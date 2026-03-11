@@ -256,14 +256,17 @@ range −32768 to +32767). Baseline for AC signals is centered at **0**.
 
 ### Sample Rate Determination
 
-The sample rate is not explicitly stored per channel. It must be inferred from
-the data size and the recording duration:
+The sample rate is **not explicitly stored** per channel in the entry header.
+It must be deduced from the data size and the recording duration:
 
 ```
 sample_rate = data_size_bytes / (duration_seconds × bytes_per_sample)
 ```
 
 Where `bytes_per_sample` is 1 for 8-bit channels, 2 for 16-bit channels.
+The result should be snapped to the nearest standard power-of-2 rate (within
+~10% tolerance), as small rounding discrepancies may arise from recordings that
+end mid-second.
 
 Typical sample rates (observed in a Hypnea 20 PSG recording):
 
@@ -277,7 +280,9 @@ Typical sample rates (observed in a Hypnea 20 PSG recording):
 | 1/60 Hz | Body position (1 sample per minute)                   |
 
 The `.exg` sub-file and the `FrequenceEEG125` metadata field provide
-confirmation of the EEG sample rate.
+confirmation of the EEG ADC rate (128 Hz). Note that 8-bit EEG channels (`.EE*`)
+are stored at 256 Hz (2× the ADC rate), while 16-bit channels
+(`.EE*_16b_125Hz`) are stored at 128 Hz.
 
 ## Physical Calibration
 
@@ -442,15 +447,27 @@ one event per line:
 start_sample  duration_samples  type
 ```
 
-Both `start_sample` and `duration_samples` are in **EEG sample units**
-(typically 128 Hz, as given by `FrequenceEEG125`). To convert to seconds:
+**Important**: The sample units are **not** necessarily the EEG sample rate.
+Each event file uses the sample clock of the channel it was derived from:
+
+| Event file | Derived from        | Observed clock |
+| ---------- | ------------------- | -------------- |
+| `.MEV`     | Flow analysis (ELP) | 64 Hz          |
+| `.MPJ`     | Effort/EMG          | 8 Hz           |
+
+Since the reference clock is not stored in the file, it must be deduced. The
+reliable method is to find the standard rate (from the set 1, 2, 4, 8, 16, 32,
+64, 128, 256) that makes the last event's timestamp fall within (but close to
+the end of) the recording duration:
 
 ```
-start_sec = start_sample / 128
-duration_sec = duration_samples / 128
+for each candidate_rate in standard_rates:
+    last_event_sec = max_sample / candidate_rate
+    if last_event_sec <= recording_duration:
+        pick the rate that maximises last_event_sec
 ```
 
-Observed event types:
+Observed event types for MEV:
 - **0**: Standard micro-arousal
 - **3**: Micro-arousal associated with a respiratory event
 
@@ -467,18 +484,25 @@ Same text format as `.MEV`, with an additional fourth column:
 start_sample  duration_samples  col3  col4
 ```
 
-Times are also in EEG sample units (128 Hz). The third and fourth columns
-appear to encode event classification (e.g., isolated vs. periodic).
+Times are in the channel's own sample clock (observed: 8 Hz). The third and
+fourth columns appear to encode event classification (e.g., isolated vs.
+periodic).
 
 ### Hypnogram (.STD)
 
 The `.STD` sub-file contains the sleep staging (hypnogram) as plain text.
 
-- First line: a header value (observed: epoch count or internal reference)
+- First line: a header value (observed: `1282`; interpretation uncertain —
+  possibly epoch duration in flow-channel sample units, i.e. 1282/64 ≈ 20s,
+  or an internal reference count)
 - Subsequent lines: one integer per epoch, representing the sleep stage
 
-The epoch duration is computed as `recording_duration / number_of_epochs`
-(typically ~30–34 seconds).
+The epoch duration is **30 seconds** (standard AASM), consistent with the
+`.dat` field `nombre_page_minute:2` (2 display pages per minute = 30s pages).
+The hypnogram may not span the full recording duration — the auto-scorer
+produces a fixed number of epochs that may be shorter than the total recording.
+It also continues scoring past electrode removal, so late epochs may contain
+invalid staging.
 
 Stage codes:
 

@@ -17,19 +17,21 @@ File structure:
   - The ".exg" sub-file contains channel configuration (names, types, Vcc, etc.)
   - The ".dat" sub-file contains recording metadata (date, duration, etc.)
 
-Channel naming convention:
+Channel naming convention (sample rates are deduced from file_size / duration):
   EE1-EE6 / EE*_16b_125Hz  -> EEG (F4-A1, C4-A1, O2-A1, F3-A2, C3-A2, O1-A2)
   OO1-OO3 / OO*_16b_125Hz  -> EOG (OG-A1, OD-A1) + ECG
   EM1-EM3 / EM*_16b_250Hz  -> EMG (Menton1, Menton2, Jmb3)
-  EC1-EC6                   -> EEG (8-bit, 8 Hz derived)
-  ABD, THO                  -> Abdominal/Thoracic effort (8 Hz)
-  SPR                       -> Snoring/Sound (8 Hz)
-  SAT                       -> SpO2 (1 Hz)
-  FCA                       -> Heart rate (1 Hz)
-  SO1, SO2                  -> SpO2 waveform / plethysmogram (8 Hz)
-  NAS16_128                 -> Nasal pressure (16-bit, 128 Hz)
-  POS                       -> Body position (1/60 Hz)
-  ELP                       -> Nasal pressure/flow (64 Hz)
+  EC1-EC6                   -> EEG (8-bit, derived)
+  ABD, THO                  -> Abdominal/Thoracic effort
+  SPR                       -> Snoring/Sound
+  SAT                       -> SpO2
+  FCA                       -> Heart rate
+  SO1, SO2                  -> SpO2 waveform / plethysmogram
+  NAS16_128                 -> Nasal pressure (16-bit)
+  POS                       -> Body position (upsampled to 1 Hz)
+  ELP                       -> Nasal pressure/flow
+  DFI                       -> Flow limitation index (derived)
+  LIM                       -> Flow limitation events (text, EEG sample units)
 """
 
 import struct
@@ -115,23 +117,27 @@ def parse_dat_header(data, entries):
     return info
 
 
-def parse_events(data, entry_lookup, ext, fs=128):
+def parse_events(data, entry_lookup, ext, duration_sec):
     """Parse a text-based event sub-file (MEV, MPJ, etc.).
 
     Each line: start_sample  duration_samples  type [...]
-    Times are in EEG sample units (default 128 Hz).
+    The sample clock rate is auto-deduced by finding the standard rate that
+    makes the last event fall within the recording duration.
 
-    Returns list of (start_sec, duration_sec, event_type).
+    Returns (events, deduced_fs) where events is a list of
+    (start_sec, duration_sec, event_type) tuples.
     """
     if ext not in entry_lookup and ext.upper() not in entry_lookup:
-        return []
+        return [], None
     key = ext if ext in entry_lookup else ext.upper()
     e_idx, e_name, e_name_end = entry_lookup[key]
     raw, size = extract_subfile_data(data, e_idx, e_name_end)
     if raw is None:
-        return []
+        return [], None
     text = raw.decode('ascii', errors='replace')
-    events = []
+
+    # First pass: collect raw sample values
+    raw_events = []
     for line in text.strip().split('\n'):
         parts = line.split()
         if len(parts) >= 3:
@@ -139,10 +145,31 @@ def parse_events(data, entry_lookup, ext, fs=128):
                 start_sample = int(parts[0])
                 dur_sample = int(parts[1])
                 etype = int(parts[2])
-                events.append((start_sample / fs, dur_sample / fs, etype))
+                if start_sample >= 0:
+                    raw_events.append((start_sample, dur_sample, etype))
             except ValueError:
                 continue
-    return events
+
+    if not raw_events:
+        return [], None
+
+    # Deduce the sample rate: find the standard rate where the last event
+    # (start + duration) fits within the recording but is closest to the end.
+    max_sample = max(s + d for s, d, _ in raw_events)
+    best_rate = None
+    best_end = 0
+    for rate in STANDARD_RATES:
+        end_sec = max_sample / rate
+        if end_sec <= duration_sec and end_sec > best_end:
+            best_end = end_sec
+            best_rate = rate
+
+    if best_rate is None:
+        # All rates overshoot; pick the one closest to duration
+        best_rate = min(STANDARD_RATES, key=lambda r: abs(max_sample / r - duration_sec))
+
+    events = [(s / best_rate, d / best_rate, t) for s, d, t in raw_events]
+    return events, best_rate
 
 
 def parse_hypnogram(data, entry_lookup):
@@ -209,7 +236,7 @@ def hypnogram_to_signal(stages, duration_sec, sample_rate=1):
     if not stages:
         return signal
 
-    epoch_dur = duration_sec / len(stages)
+    epoch_dur = 30  # Standard AASM 30-second epochs
     for i, stage in enumerate(stages):
         mapped = stage_map.get(stage, 1)
         s = int(i * epoch_dur * sample_rate)
@@ -219,6 +246,25 @@ def hypnogram_to_signal(stages, duration_sec, sample_rate=1):
         signal[s:e] = mapped
 
     return signal
+
+
+STANDARD_RATES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+
+
+def deduce_sample_rate(file_size, duration_sec, bytes_per_sample=1):
+    """Deduce sample rate from file size and recording duration.
+
+    Computes file_size / duration / bytes_per_sample and snaps to the nearest
+    standard power-of-2 rate (within 10% tolerance).
+    Returns the snapped rate, or the raw rounded rate if no standard matches.
+    """
+    if duration_sec <= 0 or file_size <= 0:
+        return None
+    raw_rate = file_size / bytes_per_sample / duration_sec
+    for std in STANDARD_RATES:
+        if abs(raw_rate - std) <= std * 0.1:
+            return std
+    return round(raw_rate)
 
 
 def write_edf(filename, signals, patient_info, recording_info, start_datetime,
@@ -366,7 +412,8 @@ def convert_cid_to_edf(cid_path, edf_path=None, use_16bit=True):
     print(f"  Start: {start_dt}")
 
     # Define which channels to export to EDF
-    # Map: (subfile_ext, sample_rate, is_16bit, label, unit, phys_min, phys_max, transducer)
+    # Map: (subfile_ext, is_16bit, label, unit, phys_min, phys_max, transducer)
+    # Sample rates are deduced from file size / duration / bytes_per_sample.
     eeg_vcc = 120  # uV from exg config
     eog_vcc = 200
     ecg_vcc = 1000
@@ -375,111 +422,108 @@ def convert_cid_to_edf(cid_path, edf_path=None, use_16bit=True):
     channel_defs = []
 
     if use_16bit:
-        # Prefer 16-bit channels where available
-        # EEG: 6 channels at 128 Hz, 16-bit LE
         eeg_names = ['F4-A1', 'C4-A1', 'O2-A1', 'F3-A2', 'C3-A2', 'O1-A2']
         for i, label in enumerate(eeg_names, 1):
             ext = f'EE{i}_16b_125Hz'
             if ext in entry_lookup:
-                channel_defs.append((ext, 128, True, f'EEG {label}', 'uV',
+                channel_defs.append((ext, True, f'EEG {label}', 'uV',
                                      -eeg_vcc, eeg_vcc, 'EEG electrode'))
 
-        # EOG: 2 channels at 128 Hz, 16-bit LE
         eog_names = ['EOG OG-A1', 'EOG OD-A1']
         for i, label in enumerate(eog_names, 1):
             ext = f'OO{i}_16b_125Hz'
             if ext in entry_lookup:
-                channel_defs.append((ext, 128, True, label, 'uV',
+                channel_defs.append((ext, True, label, 'uV',
                                      -eog_vcc, eog_vcc, 'EOG electrode'))
 
-        # ECG: channel 9 (OO3 in raw, but no 16-bit version; use 8-bit at 256 Hz)
-        # Actually ECG might be in EC* channels at 8 Hz or in OO3 at 256Hz
-        # OO3 is the ECG based on exg voie9 mapping
         if 'OO3' in entry_lookup:
-            # OO3 is 8-bit at 256 Hz (same size as EE channels but 8-bit)
-            # For ECG, use the 8-bit version (no 16-bit available for OO3)
-            channel_defs.append(('OO3', 256, False, 'ECG', 'uV',
+            channel_defs.append(('OO3', False, 'ECG', 'uV',
                                  -ecg_vcc, ecg_vcc, 'ECG electrode'))
 
-        # EMG: 3 channels
         emg_names = ['EMG Menton1', 'EMG Menton2', 'EMG Jmb3']
         for i, label in enumerate(emg_names, 1):
             ext = f'EM{i}_16b_250Hz'
             if ext in entry_lookup:
-                channel_defs.append((ext, 256, True, label, 'uV',
+                channel_defs.append((ext, True, label, 'uV',
                                      -emg_vcc, emg_vcc, 'EMG electrode'))
     else:
-        # Use 8-bit channels (256 Hz for EEG/EOG, 128 Hz for EMG)
         eeg_names = ['F4-A1', 'C4-A1', 'O2-A1', 'F3-A2', 'C3-A2', 'O1-A2']
         for i, label in enumerate(eeg_names, 1):
             ext = f'EE{i}'
             if ext in entry_lookup:
-                channel_defs.append((ext, 256, False, f'EEG {label}', 'uV',
+                channel_defs.append((ext, False, f'EEG {label}', 'uV',
                                      -eeg_vcc, eeg_vcc, 'EEG electrode'))
 
         eog_names = ['EOG OG-A1', 'EOG OD-A1']
         for i, label in enumerate(eog_names, 1):
             ext = f'OO{i}'
             if ext in entry_lookup:
-                channel_defs.append((ext, 256, False, label, 'uV',
+                channel_defs.append((ext, False, label, 'uV',
                                      -eog_vcc, eog_vcc, 'EOG electrode'))
 
         if 'OO3' in entry_lookup:
-            channel_defs.append(('OO3', 256, False, 'ECG', 'uV',
+            channel_defs.append(('OO3', False, 'ECG', 'uV',
                                  -ecg_vcc, ecg_vcc, 'ECG electrode'))
 
         emg_names = ['EMG Menton1', 'EMG Menton2', 'EMG Jmb3']
         for i, label in enumerate(emg_names, 1):
             ext = f'EM{i}'
             if ext in entry_lookup:
-                channel_defs.append((ext, 128, False, label, 'uV',
+                channel_defs.append((ext, False, label, 'uV',
                                      -emg_vcc, emg_vcc, 'EMG electrode'))
 
-    # Nasal pressure (16-bit at 128 Hz)
+    # Nasal pressure (16-bit)
     if 'NAS16_128' in entry_lookup:
-        channel_defs.append(('NAS16_128', 128, True, 'Nasal Pres', 'cmH2O',
+        channel_defs.append(('NAS16_128', True, 'Nasal Pres', 'cmH2O',
                              -10, 10, 'Nasal cannula'))
 
     # Respiratory effort
     if 'THO' in entry_lookup:
-        channel_defs.append(('THO', 8, False, 'Thor effort', '', -1, 1, 'Thoracic belt'))
+        channel_defs.append(('THO', False, 'Thor effort', '', -1, 1, 'Thoracic belt'))
     if 'ABD' in entry_lookup:
-        channel_defs.append(('ABD', 8, False, 'Abdo effort', '', -1, 1, 'Abdominal belt'))
+        channel_defs.append(('ABD', False, 'Abdo effort', '', -1, 1, 'Abdominal belt'))
 
     # Snoring
     if 'SPR' in entry_lookup:
-        channel_defs.append(('SPR', 8, False, 'Snoring', '', 0, 1, 'Microphone'))
+        channel_defs.append(('SPR', False, 'Snoring', '', 0, 1, 'Microphone'))
 
     # SpO2 waveform
     if 'SO1' in entry_lookup:
-        channel_defs.append(('SO1', 8, False, 'SpO2 wave', '', 0, 100, 'Pulse oximeter'))
+        channel_defs.append(('SO1', False, 'SpO2 wave', '', 0, 100, 'Pulse oximeter'))
 
     # SpO2
     if 'SAT' in entry_lookup:
-        channel_defs.append(('SAT', 1, False, 'SpO2', '%', 0, 100, 'Pulse oximeter'))
+        channel_defs.append(('SAT', False, 'SpO2', '%', 0, 100, 'Pulse oximeter'))
 
     # Heart rate
     if 'FCA' in entry_lookup:
-        channel_defs.append(('FCA', 1, False, 'Heart Rate', 'bpm', 0, 255, 'Pulse oximeter'))
+        channel_defs.append(('FCA', False, 'Heart Rate', 'bpm', 0, 255, 'Pulse oximeter'))
 
-    # Body position
+    # Body position (1 sample per 60 seconds, upsampled to 1 Hz for EDF)
     if 'POS' in entry_lookup:
-        # 1 sample per 60 seconds = very low rate. We'll upsample to 1 Hz for EDF compatibility.
-        channel_defs.append(('POS', -1, False, 'Position', '', 0, 7, 'Position sensor'))
+        channel_defs.append(('POS', False, 'Position', '', 0, 7, 'Position sensor'))
 
-    # Flow (ELP - 64 Hz)
+    # Flow (nasal thermistor)
     if 'ELP' in entry_lookup:
-        channel_defs.append(('ELP', 64, False, 'Flow', '', -1, 1, 'Nasal thermistor'))
+        channel_defs.append(('ELP', False, 'Flow', '', -1, 1, 'Nasal thermistor'))
 
-    # Parse events and hypnogram
-    mev_events = parse_events(data, entry_lookup, 'MEV', fs=128)
-    mpj_events = parse_events(data, entry_lookup, 'MPJ', fs=128)
+    # Flow limitation index (derived flattening index)
+    if 'DFI' in entry_lookup:
+        channel_defs.append(('DFI', False, 'Flow Limit Idx', '',
+                             -1, 1, 'Derived'))
+
+    # Parse events (sample rate auto-deduced per event file) and hypnogram
+    mev_events, mev_fs = parse_events(data, entry_lookup, 'MEV', duration_sec)
+    mpj_events, mpj_fs = parse_events(data, entry_lookup, 'MPJ', duration_sec)
+    lim_events, lim_fs = parse_events(data, entry_lookup, 'LIM', duration_sec)
     hypnogram = parse_hypnogram(data, entry_lookup)
 
     if mev_events:
-        print(f"  Micro-arousals (MEV): {len(mev_events)} events")
+        print(f"  Micro-arousals (MEV): {len(mev_events)} events (deduced fs={mev_fs} Hz)")
     if mpj_events:
-        print(f"  Leg movements (MPJ): {len(mpj_events)} events")
+        print(f"  Leg movements (MPJ): {len(mpj_events)} events (deduced fs={mpj_fs} Hz)")
+    if lim_events:
+        print(f"  Flow limitations (LIM): {len(lim_events)} events (deduced fs={lim_fs} Hz)")
     if hypnogram:
         print(f"  Hypnogram (STD): {len(hypnogram)} epochs")
 
@@ -489,7 +533,7 @@ def convert_cid_to_edf(cid_path, edf_path=None, use_16bit=True):
     data_record_duration = 1  # 1-second records
     signals = []
 
-    for ext, sample_rate, is_16bit, label, unit, phys_min, phys_max, transducer in channel_defs:
+    for ext, is_16bit, label, unit, phys_min, phys_max, transducer in channel_defs:
         if ext not in entry_lookup:
             print(f"  WARNING: Channel {ext} not found, skipping")
             continue
@@ -501,13 +545,22 @@ def convert_cid_to_edf(cid_path, edf_path=None, use_16bit=True):
             print(f"  WARNING: No data for {ext}, skipping")
             continue
 
-        # Handle position channel specially (upsample from 1/60Hz to 1Hz)
-        if sample_rate == -1:
-            # Position: 1 sample per 60 seconds
+        bytes_per_sample = 2 if is_16bit else 1
+
+        # Deduce sample rate from file size
+        deduced_rate = deduce_sample_rate(size, duration_sec, bytes_per_sample)
+        if deduced_rate is None:
+            print(f"  WARNING: Cannot deduce rate for {ext}, skipping")
+            continue
+
+        # Handle position channel specially (very low rate -> upsample to 1 Hz)
+        if label == 'Position':
             pos_samples = np.frombuffer(raw, dtype=np.uint8)
-            # Upsample to 1 Hz by repeating each value 60 times
-            upsampled = np.repeat(pos_samples, 60)
-            # Truncate or pad to match duration
+            # Compute seconds per sample (e.g. 60 for 1/60 Hz)
+            n_samples = len(pos_samples)
+            secs_per_sample = max(1, round(duration_sec / n_samples)) if n_samples > 0 else 60
+            # Upsample to 1 Hz
+            upsampled = np.repeat(pos_samples, secs_per_sample)
             target_len = duration_sec
             if len(upsampled) >= target_len:
                 signal_data = upsampled[:target_len].astype(np.int16)
@@ -518,27 +571,22 @@ def convert_cid_to_edf(cid_path, edf_path=None, use_16bit=True):
             digital_min = 0
             digital_max = 7
         elif is_16bit:
-            # 16-bit little-endian signed
             signal_data = np.frombuffer(raw, dtype='<i2')
-            actual_rate = sample_rate
+            actual_rate = deduced_rate
             digital_min = -32768
             digital_max = 32767
         else:
-            # 8-bit unsigned -> convert to signed int16 for EDF
             raw_u8 = np.frombuffer(raw, dtype=np.uint8)
-            # For AC signals (EEG, EOG, ECG, EMG, respiratory), center at 128
-            # For DC signals (SAT, FCA), keep as-is (0-255)
-            if label.startswith(('SpO2', 'Heart', 'Snor', 'SpO2 w')):
-                # DC signal: map 0-255 directly
+            # DC signals: keep 0-255 range; AC signals: center at 0
+            if label.startswith(('SpO2', 'Heart', 'Snor')):
                 signal_data = raw_u8.astype(np.int16)
                 digital_min = 0
                 digital_max = 255
             else:
-                # AC signal: center at 0 (subtract 128)
                 signal_data = raw_u8.astype(np.int16) - 128
                 digital_min = -128
                 digital_max = 127
-            actual_rate = sample_rate
+            actual_rate = deduced_rate
 
         samples_per_record = actual_rate * data_record_duration
         expected_total = duration_sec * actual_rate
@@ -604,6 +652,25 @@ def convert_cid_to_edf(cid_path, edf_path=None, use_16bit=True):
             'prefiltering': '',
             'samples_per_record': 1,
             'data': mpj_signal,
+        })
+
+    # Add flow limitation channel (binary 0/1 signal at 1 Hz)
+    if lim_events:
+        lim_signal = events_to_signal(lim_events, duration_sec, sample_rate=1)
+        print(f"  {'Flow limit':16s}: {'LIM':20s}    1 Hz, "
+              f"{len(lim_signal):>10,} samples, "
+              f"{len(lim_events)} events")
+        signals.append({
+            'label': 'Flow limit',
+            'transducer_type': 'Auto-scored',
+            'physical_dimension': '',
+            'physical_min': 0,
+            'physical_max': 1,
+            'digital_min': 0,
+            'digital_max': 1,
+            'prefiltering': '',
+            'samples_per_record': 1,
+            'data': lim_signal,
         })
 
     # Add hypnogram channel (W=0, REM=-1, N1=-2, N2=-3, N3=-4)
